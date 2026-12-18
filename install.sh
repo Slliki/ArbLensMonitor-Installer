@@ -17,7 +17,16 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-TAG = re.compile(r"v\d{4}\.\d{2}\.\d{2}-\d{1,6}\Z")
+# Set once when packaging. Never select the channel from a request or settings.
+CHANNEL = "stable"
+
+
+def tag_pattern(channel):
+    suffix = "" if channel == "stable" else "-" + re.escape(channel) + r"\.[1-9][0-9]{0,5}"
+    return re.compile(r"v[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9]{1,6}" + suffix + r"\Z")
+
+
+TAG = tag_pattern(CHANNEL)
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 CONFIG = Path("/etc/arblens/release-access.json")
 ARCHIVE = "arblens-source.tar.gz"
@@ -59,7 +68,7 @@ def json_request(origin, path, **kwargs):
         return json.loads(response.read(65_537))
 
 
-def signed_manifest(envelope, key):
+def signed_manifest(envelope, key, channel=CHANNEL):
     data = base64.b64decode(envelope["manifest"], validate=True)
     signature = base64.b64decode(envelope["signature"], validate=True)
     if len(data) > 32_768 or len(signature) != 64:
@@ -74,19 +83,30 @@ def signed_manifest(envelope, key):
     if result.returncode != 0:
         raise ValueError("发布签名验证失败")
     manifest = json.loads(data)
-    if not TAG.fullmatch(manifest.get("tag", "")) or set(manifest.get("sha256", {})) != set(FILES):
+    if (manifest.get("channel", "stable") != channel
+            or not tag_pattern(channel).fullmatch(manifest.get("tag", ""))
+            or set(manifest.get("sha256", {})) != set(FILES)):
         raise ValueError("发布清单无效")
     if any(not re.fullmatch(r"[0-9a-f]{64}", digest) for digest in manifest["sha256"].values()):
         raise ValueError("发布校验值无效")
     return manifest
 
 
+def check_config(config):
+    if config.get("channel", "stable") != CHANNEL:
+        raise ValueError("实例授权与安装渠道不一致")
+
+
 def latest(config):
+    check_config(config)
     value = json_request(config["origin"], "/v1/latest", token=config["token"])
     return signed_manifest(value, config["public_key"])
 
 
 def download(config, tag, directory):
+    check_config(config)
+    if not TAG.fullmatch(tag):
+        raise ValueError("下载版本与安装渠道不一致")
     value = json_request(config["origin"], "/v1/ticket", token=config["token"], body={"tag": tag})
     manifest = signed_manifest(value, config["public_key"])
     if manifest["tag"] != tag or not TOKEN.fullmatch(value.get("ticket", "")):
@@ -136,8 +156,17 @@ def bootstrap(origin, key):
     key = key.replace("\r\n", "\n")
     config = {"origin": origin, "public_key": key}
     existing = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+    if existing:
+        check_config(existing)
+    if CHANNEL != "stable":
+        config["channel"] = CHANNEL
     if existing.get("origin") == origin and existing.get("public_key", "").replace("\r\n", "\n") == key:
         config["token"] = existing["token"]
+    elif CHANNEL != "stable":
+        # Only a token provisioned locally by the owner. No shared enrollment.
+        config["token"] = getpass.getpass("请输入专用实例凭证：")
+        if not TOKEN.fullmatch(config["token"]):
+            raise ValueError("实例凭证格式无效")
     else:
         with open("/dev/tty", "w"):
             pass
@@ -154,7 +183,7 @@ def bootstrap(origin, key):
 
 
 try:
-    bootstrap(*json.loads(base64.b64decode("WyJodHRwczovLzE1MC4xMDkuMTk3LjI0OCIsICItLS0tLUJFR0lOIFBVQkxJQyBLRVktLS0tLVxuTUNvd0JRWURLMlZ3QXlFQWFxTzJUSkk4UUJxcndnN3RIQnBsZG55c04wM0RDcHFRTmJaak5pbmt3T289XG4tLS0tLUVORCBQVUJMSUMgS0VZLS0tLS1cbiJd")))
+    bootstrap(*json.loads(base64.b64decode("WyJodHRwczovLzE1MC4xMDkuMTk3LjI0OC9hcmJsZW5zLWNvbmYiLCAiLS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS1cbk1Db3dCUVlESzJWd0F5RUFhcU8yVEpJOFFCcXJ3Zzd0SEJwbGRueXNOMDNEQ3BxUU5iWmpOaW5rd09vPVxuLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tXG4iXQ==")))
 except (ValueError, OSError, KeyError, subprocess.TimeoutExpired) as exc:
     import sys
     print(str(exc), file=sys.stderr)
